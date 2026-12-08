@@ -2,6 +2,9 @@
   "id": "omp-usage",
   "name": "OMP usage",
   "description": "Combined usage cards across Oh My Pi logins, one window per shared Antigravity quota, and a screen that uses a Codex saved reset after you confirm.",
+  "media": [
+    "assets/saved-resets.png"
+  ],
   "requirements": {
     "paseo": ">=0.20.1"
   }

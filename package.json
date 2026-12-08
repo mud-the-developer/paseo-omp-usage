@@ -17,7 +17,8 @@
     "client/",
     "server/",
     "shared/",
-    "icons/"
+    "icons/",
+    "assets/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
