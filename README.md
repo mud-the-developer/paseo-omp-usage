@@ -40,6 +40,8 @@ The daemon runs `omp usage --json`, reusing a result for up to a minute, and `om
 
 ## Develop
 
+Use Node.js 22.13 or a supported newer release (24.3+ recommended) for the development tools.
+
 ```sh
 npm install
 npm run typecheck

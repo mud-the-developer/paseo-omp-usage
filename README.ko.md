@@ -40,6 +40,8 @@ paseo plugin ls
 
 ## 개발
 
+개발 도구에는 Node.js 22.13 또는 지원되는 상위 버전을 사용하세요(24.3 이상 권장).
+
 ```sh
 npm install
 npm run typecheck
