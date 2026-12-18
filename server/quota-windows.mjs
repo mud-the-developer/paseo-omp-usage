@@ -5,7 +5,7 @@
  * @typedef {{
  *   id: string,
  *   label: string,
- *   scope?: { tier?: string | null, sharedGroup?: string | null, windowId?: string | null } | null,
+ *   scope?: { tier?: string | null, sharedGroup?: string | null, windowId?: string | null, invalid?: boolean } | null,
  *   window?: { durationMs?: number | null, resetsAt?: number | null, label?: string | null } | null,
  *   amount?: {
  *     used?: number | null,
@@ -17,6 +17,7 @@
  * }} OmpLimit
  * @typedef {{
  *   provider: string,
+ *   duplicate?: boolean,
  *   limits: OmpLimit[],
  *   resetCredits?: { availableCount?: number | null } | null,
  *   metadata?: {
@@ -34,36 +35,85 @@
  *   usedPct: number | null,
  *   resetsAt: string | null,
  *   summary: boolean,
+ *   conflict?: boolean,
+ *   invalidScope?: boolean,
  * }} QuotaWindow
  */
 
+/** Merge repeated reports only for the same provider and stored login, never by email.
+ * @param {OmpReport[]} reports
+ * @returns {OmpReport[]}
+ */
+export function uniqueReports(reports) {
+  const byLogin = new Map();
+  for (const report of reports) {
+    const id = report.metadata?.credentialId;
+    const key = Number.isSafeInteger(id) && id > 0 ? `${report.provider}:${id}` : report;
+    const previous = byLogin.get(key);
+    if (!previous) byLogin.set(key, report);
+    else {
+      // Don't mutate a report shared with another reader or sum duplicate inventories.
+      byLogin.set(key, { ...previous, duplicate: true, limits: [...previous.limits, ...report.limits], resetCredits: null });
+    }
+  }
+  return [...byLogin.values()];
+}
+
+/** @param {OmpReport} report */
+function readings(report, combined) {
+  const own = new Map();
+  for (const limit of report.limits) {
+    const duration = limit.window?.durationMs;
+    const durationMs = Number.isSafeInteger(duration) && duration > 0 ? duration : null;
+    const window = durationMs !== null ? `d:${durationMs}` : (limit.scope?.windowId?.trim() || limit.window?.label?.trim() || limit.label);
+    const invalid = limit.scope?.invalid;
+    const tier = invalid ? "Unknown tier" : combined ? meter(report.provider, limit) : limit.scope?.tier?.trim() || null;
+    const group = limit.scope?.sharedGroup?.trim();
+    const quota = invalid ? `unknown:${limit.id}` : combined ? null : group ? `group:${group}` : `limit:${limit.id}`;
+    const key = JSON.stringify([tier, quota, durationMs, window]);
+    const reset = limit.window?.resetsAt;
+    const resetsAt = Number.isSafeInteger(reset) && reset > 0 && reset <= 8.64e15 ? reset : null;
+    const fraction = usedFraction(limit.amount);
+    // Only Codex's unused second slot is a placeholder. Other meters can report a genuine zero.
+    if (report.provider === "openai-codex" && limit.id === "openai-codex:secondary" &&
+        duration === 0 && resetsAt === null && !fraction) continue;
+    const previous = own.get(key);
+    const conflict = report.duplicate || (previous &&
+      (previous.conflict || fraction !== previous.fraction || resetsAt !== previous.resetsAt));
+    // A missing reading never beats zero. With equal usage prefer the earliest known reset.
+    const order = previous && ((previous.fraction ?? -1) - (fraction ?? -1) ||
+      (resetsAt ?? Infinity) - (previous.resetsAt ?? Infinity) || limit.label.localeCompare(previous.label));
+    if (previous && order >= 0) {
+      previous.conflict = conflict;
+    } else {
+      own.set(key, { fraction, resetsAt, label: limit.label, tier, durationMs, window, conflict, invalid });
+    }
+  }
+  return own;
+}
+
 /**
  * One window per quota. OMP repeats a shared quota once for every model that draws on it.
- * Windows of the first tier OMP lists are marked for Paseo's summary.
+ * Windows of the first valid tier OMP lists are marked for Paseo's summary.
  *
  * @param {OmpReport} report
  * @returns {QuotaWindow[]}
  */
 export function quotaWindows(report) {
-  const limits = report.limits.filter((limit) => !isEmptySlot(limit));
-  const firstTier = limits[0]?.scope?.tier ?? null;
-  const seen = new Set();
+  const own = readings(report, false);
+  let firstTier;
   const windows = [];
-  for (const limit of limits) {
-    const quota = limit.scope?.sharedGroup ?? limit.id;
-    if (seen.has(quota)) continue;
-    seen.add(quota);
-    const tier = limit.scope?.tier ?? null;
-    const durationMs = limit.window?.durationMs;
-    const resetsAt = limit.window?.resetsAt;
+  for (const { label, tier, durationMs, fraction, resetsAt, conflict, invalid } of own.values()) {
+    if (!invalid && firstTier === undefined) firstTier = tier;
     windows.push({
-      label: limit.label,
+      label,
       ...(tier ? { scope: { id: slug(tier), label: tier } } : {}),
       durationSeconds: durationMs > 0 ? durationMs / 1000 : null,
-      usedPct: usedPct(limit.amount),
-      // OMP reports 0 for a window that has not started.
-      resetsAt: resetsAt > 0 ? new Date(resetsAt).toISOString() : null,
-      summary: tier === firstTier,
+      usedPct: fraction === null ? null : percent(fraction),
+      resetsAt: resetsAt === null ? null : new Date(resetsAt).toISOString(),
+      ...(conflict ? { conflict: true } : {}),
+      ...(invalid ? { invalidScope: true } : {}),
+      summary: !invalid && tier === firstTier,
     });
   }
   return windows;
@@ -74,36 +124,23 @@ export function quotaWindows(report) {
  * `omp usage`. Logins' windows of the same length are one window; a tier keeps its own, since
  * it is a separate quota (Claude's Fable cap, an Antigravity model group). A login counts once
  * per window, with its highest use. The window shows the average over the logins that report
- * it, so 100% means each of them is spent, and the soonest reset, when the first of them gets
- * its quota back.
+ * a value. The earliest known reset among those readings is the first recovery.
  *
  * @param {OmpReport[]} reports one provider's, one per login
  * @returns {(QuotaWindow & { scope: { id: string, label: string }, windowKey: string, logins: number })[]}
  */
 export function combinedWindows(reports) {
   const buckets = new Map();
-  for (const report of reports) {
-    const own = new Map();
-    for (const limit of report.limits) {
-      const fraction = usedFraction(limit.amount);
-      if (fraction === null || isEmptySlot(limit)) continue;
-      const durationMs = limit.window?.durationMs ?? null;
-      const tier = meter(report.provider, limit);
-      // OMP's window identity: the length, else the window's ID or name.
-      const window = durationMs !== null ? `d:${durationMs}` : (limit.scope?.windowId ?? limit.window?.label ?? limit.label);
-      const key = `${tier ?? ""}\0${window}`;
-      const resetsAt = limit.window?.resetsAt > 0 ? limit.window.resetsAt : null;
-      const previous = own.get(key);
-      if (!previous || fraction > previous.fraction) {
-        own.set(key, { fraction, resetsAt, label: limit.label, tier, durationMs, window });
-      }
-    }
-    for (const [key, entry] of own) {
+  for (const report of uniqueReports(reports)) {
+    for (const [key, entry] of readings(report, true)) {
       const bucket = buckets.get(key) ?? { ...entry, total: 0, logins: 0, resetsAt: null };
-      bucket.total += entry.fraction;
-      bucket.logins += 1;
-      if (entry.resetsAt !== null && (bucket.resetsAt === null || entry.resetsAt < bucket.resetsAt)) {
-        bucket.resetsAt = entry.resetsAt;
+      if (entry.conflict) bucket.conflict = true;
+      if (entry.fraction !== null) {
+        bucket.total += entry.fraction;
+        bucket.logins += 1;
+        if (entry.resetsAt !== null && (bucket.resetsAt === null || entry.resetsAt < bucket.resetsAt)) {
+          bucket.resetsAt = entry.resetsAt;
+        }
       }
       buckets.set(key, bucket);
     }
@@ -123,9 +160,11 @@ export function combinedWindows(reports) {
       // Names a window without a length by what it was matched on, so its ID stays put when
       // another such window comes or goes.
       windowKey: slug(bucket.window),
-      usedPct: percent(bucket.total / bucket.logins),
+      usedPct: bucket.logins ? percent(bucket.total / bucket.logins) : null,
+      ...(bucket.conflict ? { conflict: true } : {}),
+      ...(bucket.invalid ? { invalidScope: true } : {}),
       resetsAt: bucket.resetsAt === null ? null : new Date(bucket.resetsAt).toISOString(),
-      summary: true,
+      summary: !bucket.invalid,
       logins: bucket.logins,
     }));
 }
@@ -145,16 +184,6 @@ function meter(provider, limit) {
   return name && name !== "primary" && name !== "secondary" ? name : null;
 }
 
-/**
- * OpenAI sometimes sends a second Codex slot with no length, use or reset. OMP names a
- * zero-length window "1 hour", but the slot is no limit.
- *
- * @param {OmpLimit} limit
- */
-function isEmptySlot(limit) {
-  return limit.window?.durationMs === 0 && !(limit.window?.resetsAt > 0) && !usedFraction(limit.amount);
-}
-
 /** @param {string} text */
 function slug(text) {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
@@ -169,18 +198,20 @@ function slug(text) {
  * @returns {T[]}
  */
 export function withUniqueIds(windows) {
+  const reserved = new Set(windows.map(({ id }) => id));
   const count = new Map();
   return windows.map((window) => {
-    const n = (count.get(window.id) ?? 0) + 1;
+    let n = count.get(window.id) ?? 0;
+    if (!n) {
+      count.set(window.id, 1);
+      return window;
+    }
+    let id;
+    do id = `${window.id}-${++n}`; while (reserved.has(id));
+    reserved.add(id);
     count.set(window.id, n);
-    return n === 1 ? window : { ...window, id: `${window.id}-${n}` };
+    return { ...window, id };
   });
-}
-
-/** @param {OmpLimit["amount"]} amount */
-function usedPct(amount) {
-  const fraction = usedFraction(amount);
-  return fraction === null ? null : percent(fraction);
 }
 
 /** @param {number} fraction */
@@ -195,11 +226,15 @@ function percent(fraction) {
  * @returns {number | null}
  */
 function usedFraction(amount) {
-  if (typeof amount?.usedFraction === "number") return amount.usedFraction;
-  if (typeof amount?.used === "number" && typeof amount.limit === "number" && amount.limit > 0) {
-    return amount.used / amount.limit;
+  if (!amount) return null;
+  const { usedFraction, used, limit, remainingFraction } = amount;
+  // Fractions must be shares. Absolute usage can legitimately exceed the allowance.
+  if (Number.isFinite(used) && used >= 0 && Number.isFinite(limit) && limit > 0) {
+    const ratio = used / limit;
+    if (ratio > 1 || usedFraction == null) return Number.isFinite(ratio * 1000) ? ratio : null;
   }
-  if (amount?.unit === "percent" && typeof amount.used === "number") return amount.used / 100;
-  if (typeof amount?.remainingFraction === "number") return Math.max(0, 1 - amount.remainingFraction);
+  if (usedFraction != null) return Number.isFinite(usedFraction) && usedFraction >= 0 && usedFraction <= 1 ? usedFraction : null;
+  if (amount.unit === "percent" && Number.isFinite(used) && used >= 0 && used <= 100) return used / 100;
+  if (Number.isFinite(remainingFraction) && remainingFraction >= 0 && remainingFraction <= 1) return 1 - remainingFraction;
   return null;
 }

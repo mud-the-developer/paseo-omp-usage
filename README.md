@@ -30,13 +30,17 @@ Requirements:
 - **Hide the duplicate Antigravity card.** Paseo's own `Oh My Pi` source still shows its Antigravity card. Hide that card in the app's usage menu.
 - **Saved resets.** Open the Command Center and choose "Use a Codex saved reset", or open Settings > Plugins and the settings of `OMP usage`. Using a reset cannot be undone.
 
+The list expires after one minute. Refresh if counts, status, ID or expiry disagree. A missing expiry is allowed but never recommended. Before spending, the plugin checks the list again, including both the saved and usable counts. If the result is unknown, check usage before trying again. Completed results remain readable for at least ten minutes while the plugin runs; a later completion removes older results.
+
 ## How the combined card adds up
 
-Windows of the same length are one window. A separately counted quota, such as Claude's Fable weekly limit, keeps its own. Each login counts once per window, with its highest use. The card shows the average over the logins that report the window. Paseo rounds it, so a shown 100% can still leave a login with a little quota. The card's `How it adds up` detail names any window that fewer logins report.
+Like OMP's capacity summary, the card groups windows by duration, or by window ID or name if no duration is reported. Separate tiers and named Codex meters keep their own windows. A shared quota can span multiple periods. The individual Antigravity summary follows OMP's first valid tier unless you pin other windows. A malformed tier appears separately as “Unknown tier” and stays out of the default summary.
+
+The plugin identifies a login by provider and credential number, not email. It does not assume one report per login or identical readings for a shared quota. Repeated or conflicting reports are flagged. Each login contributes its highest usage per window; ties use the earliest known reset. The card shows the earliest recovery among contributors and averages only reported values. `How it adds up` names partial windows. No reading means unknown, not zero or unlimited. An invalid reset time does not erase usage. Fractions must be between 0 and 1; absolute use above a reported allowance can exceed 100%. Paseo rounds percentages, so 100% can still leave a little quota.
 
 ## Data
 
-The daemon runs `omp usage --json`, reusing a result for up to a minute, and `omp usage reset` for saved resets. Paseo keeps its own copy of a report for some minutes more. The plugin reads no credential file and contacts no vendor itself. What it reads, account labels included, goes to the Paseo apps connected to the daemon.
+The daemon runs `omp usage --json` for usage and `omp usage reset` for saved resets. Ordinary checks reuse a success for one minute. A failure shows the last successful check and the next check time instead of showing old usage. There is no automatic retry. **Refresh** on the saved resets screen bypasses the wait and joins any check in progress. Paseo can keep its own copy longer. The plugin reads no credential file and contacts no vendor itself. What it reads, account labels included, goes to the Paseo apps connected to the daemon.
 
 ## Develop
 
